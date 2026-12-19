@@ -255,29 +255,88 @@ def plausible_title(s):
         return False
     return len(re.findall(r"[A-Za-z가-힣]", s)) >= 8
 
+def title_line_width(value, size):
+    """Approximate visual width for matching centred title lines.
+    Koreans/CJK occupy one em; most Latin characters occupy roughly half an em.
+    Used only as a layout hint, not as a measurement of rendered PDF glyphs.
+    """
+    width = 0.0
+    for ch in value:
+        if ch.isspace():
+            width += 0.32
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            width += 1.0
+        elif ch in "ilI.,:;!'|":
+            width += 0.28
+        elif ch in "MWmw":
+            width += 0.85
+        elif ch.isupper():
+            width += 0.67
+        else:
+            width += 0.52
+    return width * max(size, 1.0)
+
+
+def likely_title_continuation(value):
+    """Permit short second lines but exclude obvious cover/author/date fields."""
+    if not value or TITLE_BAD.match(value):
+        return False
+    if re.search(r"(?:대학교|대학원|과학기술원|학과|전공)\s*$|\buniversity\s*$|\b(?:department|faculty|graduate school)\b|@|https?://|\bdoi:", value, re.I):
+        return False
+    if re.fullmatch(r"(?:\d{4}|\d{4}\s*년(?:\s*\d{1,2}\s*월)?|\d{1,2}\s*월|\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?)", value):
+        return False
+    if re.fullmatch(r"[가-힣]{2,4}", value):
+        # Likely a Korean name; preserve short multi-word title phrases.
+        return False
+    return bool(re.search(r"[A-Za-z가-힣0-9]", value))
+
+
+def join_title_blocks(page_blocks):
+    """Join neighbouring fragments and left/centre-aligned title lines."""
+    combined = []
+    last_line = None
+    for raw_value, size, x, y in page_blocks:
+        value = clean(raw_value)
+        if not value:
+            continue
+        if combined and last_line is not None:
+            prev, ps, px, py = combined[-1]
+            lv, ls, lx, ly = last_line
+            em = max(size, ls, 1.0)
+            similar_size = abs(size-ls) <= max(1.2, em * 0.10)
+            dy = ly-y
+            prev_width = title_line_width(lv, ls)
+            next_width = title_line_width(value, size)
+            left_aligned = abs(x-lx) <= max(12.0, em * 0.9)
+            centre_aligned = abs((lx+prev_width/2)-(x+next_width/2)) <= max(em*2.0, max(prev_width,next_width)*0.12)
+            same_line = abs(dy) <= max(2.0, em*0.25) and -em*0.8 <= x-(lx+prev_width) <= em*2.0
+            next_line = em*0.38 <= dy <= em*2.6 and (left_aligned or centre_aligned)
+            # A centred continuation on the next line can have a very different x
+            # coordinate; alignment is checked by line centres, not start points.
+            close = similar_size and (same_line or next_line)
+            if (close and len(prev)+len(value)+1 <= 350
+                    and likely_title_continuation(prev) and likely_title_continuation(value)):
+                combined[-1] = (clean(prev+" "+value), max(size, ps), px, py)
+                if same_line:
+                    last_line = (clean(lv+" "+value), max(ls,size), lx, ly)
+                else:
+                    last_line = (value,size,x,y)
+                continue
+        combined.append((value,size,x,y))
+        last_line = (value,size,x,y)
+    return combined
+
+
 def extract_title(front_pages, metadata_title, blocks, group):
-    # 메타데이터가 첫 페이지들에 실제 제목으로 나타나는지 확인한다.
+    # Even a plausible PDF metadata title may contain only its first line.
+    # Check the positional extraction first so a complete title can replace it.
     meta = clean(metadata_title)
+    meta_key = normalized(meta)
     joined = normalized("\n".join(front_pages[:5]))
-    if (plausible_title(meta) and len(normalized(meta)) >= 12
-            and normalized(meta) in joined):
-        return meta
+    valid_meta = plausible_title(meta) and len(meta_key) >= 12 and meta_key in joined
     candidates = []
     for pi, page_blocks in enumerate(blocks[:4 if group != "normal" else 2]):
-        # 같은 글자 크기, 인접 좌표의 텍스트를 여러 줄 제목으로 결합한다.
-        # PDF 좌표에 따라 제목 추출에 실패할 수 있으므로 일반 텍스트도 후보로 사용.
-        combined = []
-        for value, size, x, y in page_blocks:
-            value = clean(value)
-            if not value:
-                continue
-            if combined:
-                prev, ps, px, py = combined[-1]
-                close = abs(size-ps) <= 1.0 and (abs(y-py) <= max(2, size*0.5) or (0 < py-y <= size*2.2 and abs(x-px) < 100))
-                if close and len(prev)+len(value) < 350 and not TITLE_BAD.match(value) and not TITLE_BAD.match(prev):
-                    combined[-1] = (clean(prev+" "+value), max(size, ps), px, y)
-                    continue
-            combined.append((value, size, x, y))
+        combined = join_title_blocks(page_blocks)
         for pos, (val, size, x, y) in enumerate(combined):
             if TITLE_BAD.match(val) or not plausible_title(val):
                 continue
@@ -296,6 +355,15 @@ def extract_title(front_pages, metadata_title, blocks, group):
             if val.count(",") >= 3:
                 score -= 12
             candidates.append((score, val))
+    if valid_meta:
+        # Prefer a longer, geometrically joined candidate beginning with the
+        # metadata title, rather than immediately returning a truncated title.
+        extensions = [(score, val) for score,val in candidates
+                      if score >= 24 and normalized(val).startswith(meta_key)
+                      and len(normalized(val)) >= len(meta_key)+3]
+        if extensions:
+            return max(extensions, key=lambda pair: pair[0])[1]
+        return meta
     if candidates:
         best = max(candidates, key=lambda pair: pair[0])
         if best[0] >= 24:
@@ -331,8 +399,12 @@ def read_pdf(path):
                 pieces = []
                 def visitor(value, cm, tm, font, fontsize):
                     if value and value.strip():
-                        size = abs(float(fontsize)) * max(0.1, (float(cm[0])**2 + float(cm[1])**2)**0.5)
-                        pieces.append((value, size, float(tm[4]), float(tm[5])))
+                        a,b,c,d,e,f = map(float, cm)
+                        ta,tb,tc,td,tx,ty = map(float, tm)
+                        scale = ((ta*a+tb*c)**2+(ta*b+tb*d)**2)**0.5
+                        size = abs(float(fontsize)) * max(0.1, scale)
+                        x,y = tx*a+ty*c+e, tx*b+ty*d+f
+                        pieces.append((value, size, x, y))
                 try:
                     t = reader.pages[i].extract_text(visitor_text=visitor) or ""
                 except Exception:
