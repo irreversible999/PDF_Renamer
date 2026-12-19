@@ -1,0 +1,38 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Set up Python 3.12 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt "pyinstaller>=6.11,<7"
+      - name: Run offline tests
+        run: python -m unittest -v test_pdf_renamer
+      - name: Build portable EXE
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PDF_Renamer PDF_Renamer.py
+      - name: Check executable size
+        shell: pwsh
+        run: |
+          $file = Get-Item "dist/PDF_Renamer.exe"
+          if ($file.Length -le 0) { throw "Missing executable" }
+          Write-Host ("EXE size: {0:N2} MiB" -f ($file.Length / 1MB))
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDF_Renamer_Windows_x64
+          path: dist/PDF_Renamer.exe
+          if-no-files-found: error
